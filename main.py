@@ -70,13 +70,16 @@ LIBRARY = {
 # STATE
 # ============================================================
 
-decks = {}          # user_id -> [card_numbers]
-players = {}        # user_id -> {"mp", "cap", "recovery"}
-hands = {}          # user_id -> [card_numbers]
-roll_history = {}   # user_id -> [rolls]
+decks = {}
+current_deck = {}
+hands = {}
+roll_history = {}
 
-DEFAULT_RECOVERY = 4
-HAND_SIZE = 6
+NUM_DECKS = 5
+DEFAULT_HAND_SIZE = 6
+DEFAULT_MAX_MP = 10
+DEFAULT_MP_REGEN = 4
+DEFAULT_DECK_NAME = "Deck"
 MP_FLOOR = -100
 
 # ============================================================
@@ -84,14 +87,25 @@ MP_FLOOR = -100
 # ============================================================
 
 def get_player(uid):
-    if uid not in players:
-        players[uid] = {"mp": 0, "cap": 100, "recovery": DEFAULT_RECOVERY}
-    return players[uid]
-
-def get_deck(uid):
+    if uid not in current_deck:
+        current_deck[uid] = 1
     if uid not in decks:
-        decks[uid] = []
-    return decks[uid]
+        decks[uid] = {}
+        for i in range(1, NUM_DECKS + 1):
+            decks[uid][i] = {
+                "name": f"{DEFAULT_DECK_NAME} {i}",
+                "cards": [],
+                "hand_size": DEFAULT_HAND_SIZE,
+                "max_mp": DEFAULT_MAX_MP,
+                "mp_regen": DEFAULT_MP_REGEN,
+                "mp": DEFAULT_MAX_MP,
+            }
+    return decks[uid][current_deck[uid]]
+
+def get_current_id(uid):
+    if uid not in current_deck:
+        current_deck[uid] = 1
+    return current_deck[uid]
 
 def card_text(num):
     c = LIBRARY[num]
@@ -105,8 +119,11 @@ def mp_cost(num):
     m = LIBRARY[num]["mp"]
     return m if isinstance(m, int) else 0
 
-def format_hand(hand):
-    lines = ["**Cards:**"]
+def mp_display(deck):
+    return f"{deck['mp']}/{deck['max_mp']} (+{deck['mp_regen']} from MP regen)"
+
+def format_hand(hand, deck):
+    lines = [f"**MP:** {mp_display(deck)}", "**Cards:**"]
     for i, num in enumerate(hand, 1):
         lines.append(f"{i}. {card_text(num)}")
     return "\n".join(lines)
@@ -116,17 +133,15 @@ def format_deck(nums):
         return "*(empty)*"
     return "\n".join(card_text(n) for n in nums)
 
-def ensure_category(hand, index, deck):
-    """Replace hand[index] with a card from the player's deck,
-    keeping at least one of each category present in the hand."""
+def ensure_category(hand, index, cards):
     removed = hand[index]
     remaining = [c for i, c in enumerate(hand) if i != index]
     present_types = {type_of(c) for c in remaining}
     needed_type = type_of(removed) if type_of(removed) not in present_types else None
 
-    pool = [n for n in deck if n not in remaining]
+    pool = [n for n in cards if n not in remaining]
     if not pool:
-        pool = list(deck)
+        pool = list(cards)
     if needed_type:
         typed = [n for n in pool if type_of(n) == needed_type]
         if typed:
@@ -178,15 +193,21 @@ async def on_message(message):
             "**Commands:**\n"
             "`$library all/element/shape/command` — browse cards\n"
             "`$info #` — card info\n"
-            "`$add # # #` — add card numbers to your deck\n"
-            "`$cards` — show your deck\n"
-            "`$copy` — copy your deck's spell list\n"
-            "`$draw` — draw a hand from your deck\n"
+            "`$add # # #` — add card numbers to current deck\n"
+            "`$cards` — show current deck\n"
+            "`$copy` — copy current deck's spell list\n"
+            "`$draw` — draw a hand from current deck\n"
             "`$x # # #` — use/discard cards and reroll them (costs MP)\n"
-            "`$hand` — show current hand\n"
+            "`$hand` — show current hand + MP\n"
             "`$r` — roll d20\n"
             "`$mp turn` — recover MP for the turn\n"
-            "`$settings turn #` — set MP recovery (default 4)\n"
+            "`$deck list` — list your 5 decks\n"
+            "`$deck #` — switch to deck #\n"
+            "`$deck settings name <text>` — rename current deck\n"
+            "`$deck settings hand <#>` — set hand size\n"
+            "`$deck settings maxmp <#>` — set max MP\n"
+            "`$deck settings regen <#>` — set MP regen per turn\n"
+            "`$reset` — clear current deck\n"
             "`$reset all` — reset all temp files for everyone"
         )
         return
@@ -227,41 +248,49 @@ async def on_message(message):
         if not nums:
             await message.channel.send("Use: `$add # # #` (card numbers only, one line)")
             return
-        deck = get_deck(uid)
+        deck = get_player(uid)
         added = []
         for n in nums:
             if n in LIBRARY:
-                deck.append(n)
+                deck["cards"].append(n)
                 added.append(n)
             else:
                 await message.channel.send(f"Card {n} doesn't exist.")
                 return
-        await message.channel.send(f"Added to deck: {', '.join(card_text(n) for n in added)}\n\n**Deck now:**\n{format_deck(deck)}")
+        await message.channel.send(
+            f"Added to **{deck['name']}**: {', '.join(card_text(n) for n in added)}\n\n"
+            f"**Deck now:**\n{format_deck(deck['cards'])}"
+        )
         return
 
     # ---------- CARDS ----------
     if lower.startswith('$cards') or lower.startswith('/cards'):
-        await message.channel.send(f"**Your deck:**\n{format_deck(get_deck(uid))}")
+        deck = get_player(uid)
+        await message.channel.send(
+            f"**{deck['name']}** (Hand {deck['hand_size']} | Max MP {deck['max_mp']} | Regen {deck['mp_regen']})\n"
+            f"{format_deck(deck['cards'])}"
+        )
         return
 
     # ---------- COPY ----------
     if lower.startswith('$copy') or lower.startswith('/copy'):
-        deck = get_deck(uid)
-        if not deck:
+        deck = get_player(uid)
+        if not deck["cards"]:
             await message.channel.send("Your deck is empty — use `$add` first.")
             return
-        await message.channel.send("```\n" + "\n".join(card_text(n) for n in deck) + "\n```")
+        await message.channel.send("```\n" + "\n".join(card_text(n) for n in deck["cards"]) + "\n```")
         return
 
     # ---------- DRAW ----------
     if lower.startswith('$draw') or lower.startswith('/draw'):
-        deck = get_deck(uid)
-        if len(deck) < HAND_SIZE:
-            await message.channel.send(f"Deck needs at least {HAND_SIZE} cards to draw a hand (you have {len(deck)}).")
+        deck = get_player(uid)
+        hs = deck["hand_size"]
+        if len(deck["cards"]) < hs:
+            await message.channel.send(f"Deck needs at least {hs} cards to draw a hand (you have {len(deck['cards'])}).")
             return
-        hand = random.sample(deck, HAND_SIZE)
+        hand = random.sample(deck["cards"], hs)
         hands[uid] = hand
-        await message.channel.send(f"{message.author.mention}, here are your cards:\n{format_hand(hand)}")
+        await message.channel.send(f"{message.author.mention}, here are your cards:\n{format_hand(hand, deck)}")
         return
 
     # ---------- HAND ----------
@@ -269,7 +298,8 @@ async def on_message(message):
         if uid not in hands:
             await message.channel.send("No hand yet — use `$draw`.")
             return
-        await message.channel.send(format_hand(hands[uid]))
+        deck = get_player(uid)
+        await message.channel.send(format_hand(hands[uid], deck))
         return
 
     # ---------- X (use/discard + reroll, costs MP) ----------
@@ -279,7 +309,7 @@ async def on_message(message):
             return
         parts = content.split()[1:]
         if not parts:
-            await message.channel.send("Use: `$x # # #` (card positions 1-6)")
+            await message.channel.send("Use: `$x # # #` (card positions)")
             return
         hand = hands[uid].copy()
         try:
@@ -291,28 +321,22 @@ async def on_message(message):
             await message.channel.send(f"Card numbers must be 1-{len(hand)}.")
             return
 
-        player = get_player(uid)
+        deck = get_player(uid)
         total_cost = sum(mp_cost(hand[i]) for i in idxs)
-        new_mp = player["mp"] - total_cost
+        new_mp = deck["mp"] - total_cost
 
         if new_mp < MP_FLOOR:
-            await message.channel.send(f"Can't go below {MP_FLOOR} MP! Need {total_cost}, have {player['mp']}.")
+            await message.channel.send(f"Can't go below {MP_FLOOR} MP! Need {total_cost}, have {deck['mp']}.")
             return
 
-        warning = ""
-        if player["mp"] >= 0 and new_mp < 0:
-            warning = "\n⚠️ **You've gone negative — you can't cast anything until your MP is above 0.**"
+        deck["mp"] = new_mp
 
-        player["mp"] = new_mp
-
-        deck = get_deck(uid)
         for i in idxs:
-            hand[i] = ensure_category(hand, i, deck)
+            hand[i] = ensure_category(hand, i, deck["cards"])
 
         hands[uid] = hand
         await message.channel.send(
-            f"{message.author.mention}, used {total_cost} MP (now {player['mp']} MP).{warning}\n"
-            f"{format_hand(hand)}"
+            f"{message.author.mention}, used {total_cost} MP.\n{format_hand(hand, deck)}"
         )
         return
 
@@ -324,35 +348,88 @@ async def on_message(message):
 
     # ---------- MP TURN ----------
     if lower.startswith('$mp turn') or lower.startswith('/mp turn'):
-        player = get_player(uid)
-        rec = player["recovery"]
-        player["mp"] = min(player["cap"], player["mp"] + rec)
-        await message.channel.send(f"Recovered {rec} MP. You now have {player['mp']} MP.")
+        deck = get_player(uid)
+        rec = deck["mp_regen"]
+        deck["mp"] = min(deck["max_mp"], deck["mp"] + rec)
+        await message.channel.send(f"Recovered {rec} MP. **MP:** {mp_display(deck)}")
         return
 
-    # ---------- SETTINGS ----------
-    if lower.startswith('$settings') or lower.startswith('/settings'):
+    # ---------- DECK (system) ----------
+    if lower.startswith('$deck') or lower.startswith('/deck'):
         parts = content.split()
-        if len(parts) >= 3 and parts[1].lower() == "turn" and parts[2].isdigit():
-            target = message.author
-            for m in message.mentions:
-                target = m
-                break
-            t_uid = str(target.id)
-            p = get_player(t_uid)
-            p["recovery"] = int(parts[2])
-            await message.channel.send(f"{target.mention}'s MP recovery per turn set to {p['recovery']}.")
-        else:
-            await message.channel.send("Use: `$settings turn #` (default 4)")
+        if len(parts) >= 2 and parts[1].lower() == "list":
+            get_player(uid)
+            lines = ["**Your decks:**"]
+            for i in range(1, NUM_DECKS + 1):
+                d = decks[uid][i]
+                marker = " ⬅️ current" if i == get_current_id(uid) else ""
+                lines.append(f"{i}. {d['name']} — {len(d['cards'])} cards, hand {d['hand_size']}, max MP {d['max_mp']}, regen {d['mp_regen']}{marker}")
+            await message.channel.send("\n".join(lines))
+            return
+        if len(parts) >= 3 and parts[1].lower() == "settings":
+            deck = get_player(uid)
+            key = parts[2].lower()
+            if key == "name":
+                new_name = " ".join(parts[3:]).strip()
+                if not new_name:
+                    await message.channel.send("Use: `$deck settings name <text>`")
+                    return
+                deck["name"] = new_name
+                await message.channel.send(f"Deck renamed to **{new_name}**.")
+                return
+            if key == "hand" and len(parts) >= 4 and parts[3].isdigit():
+                deck["hand_size"] = int(parts[3])
+                await message.channel.send(f"Hand size set to {deck['hand_size']}.")
+                return
+            if key == "maxmp" and len(parts) >= 4 and parts[3].isdigit():
+                deck["max_mp"] = int(parts[3])
+                if deck["mp"] > deck["max_mp"]:
+                    deck["mp"] = deck["max_mp"]
+                await message.channel.send(f"Max MP set to {deck['max_mp']}.")
+                return
+            if key == "regen" and len(parts) >= 4 and parts[3].isdigit():
+                deck["mp_regen"] = int(parts[3])
+                await message.channel.send(f"MP regen set to {deck['mp_regen']}.")
+                return
+            await message.channel.send(
+                "Use: `$deck settings name <text>` | `hand <#>` | `maxmp <#>` | `regen <#>`"
+            )
+            return
+        if len(parts) >= 2 and parts[1].isdigit():
+            n = int(parts[1])
+            if 1 <= n <= NUM_DECKS:
+                get_player(uid)
+                current_deck[uid] = n
+                d = decks[uid][n]
+                await message.channel.send(
+                    f"Switched to **{d['name']}** (deck {n}).\n"
+                    f"Cards: {len(d['cards'])} | Hand {d['hand_size']} | Max MP {d['max_mp']} | Regen {d['mp_regen']} | MP {mp_display(d)}"
+                )
+            else:
+                await message.channel.send(f"Deck number must be 1-{NUM_DECKS}.")
+            return
+        deck = get_player(uid)
+        await message.channel.send(
+            f"**{deck['name']}** (deck {get_current_id(uid)})\n"
+            f"Cards: {len(deck['cards'])} | Hand {deck['hand_size']} | Max MP {deck['max_mp']} | Regen {deck['mp_regen']} | MP {mp_display(deck)}"
+        )
         return
 
-    # ---------- RESET ALL ----------
-    if lower.startswith('$reset all') or lower.startswith('/reset all'):
-        decks.clear()
-        hands.clear()
-        players.clear()
-        roll_history.clear()
-        await message.channel.send("All temp files reset for everybody.")
+    # ---------- RESET ----------
+    if lower.startswith('$reset') or lower.startswith('/reset'):
+        parts = content.split()
+        if len(parts) >= 2 and parts[1].lower() == "all":
+            decks.clear()
+            current_deck.clear()
+            hands.clear()
+            roll_history.clear()
+            await message.channel.send("All temp files reset for everybody.")
+            return
+        deck = get_player(uid)
+        deck["cards"] = []
+        if uid in hands:
+            hands[uid] = []
+        await message.channel.send(f"Cleared **{deck['name']}**'s cards.")
         return
 
     # ---------- EXISTING KEEPERS ----------
