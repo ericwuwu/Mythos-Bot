@@ -120,8 +120,7 @@ def mp_cost(num):
     return m if isinstance(m, int) else 0
 
 def mp_display(deck):
-    # Always read live values from the deck dict
-    return f"{deck['mp']}/{deck['max_mp']} (+{deck['mp_regen']} from MP regen)"
+    return f"{deck['mp']}/{deck['max_mp']}"
 
 def format_hand(hand, deck):
     lines = [f"**MP:** {mp_display(deck)}", "**Cards:**"]
